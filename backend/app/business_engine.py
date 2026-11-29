@@ -133,7 +133,18 @@ def auto_create_alert_event(
     """根据水质超标自动生成预警事件。
 
     交叉模块流程：预警规则+水质检测 → 预警事件
+
+    生成的预警会写入实际来源（检测 id、登记编号、规则 id），后续只能按这些
+    字段找到关联；同一笔检测的同一规则重复试算时复用原预警，不重复生成。
     """
+    from app.services import linkage
+
+    quality_id = int(water_quality_entry.get("id", 0))
+    rule_id = triggered_rule.get("rule_id")
+    for row in linkage.alerts_for_quality(quality_id):
+        if row.get("_source_alert_rule_id") == rule_id:
+            return row
+
     rows = _store().rows("alert_event")
     event_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
 
@@ -154,8 +165,12 @@ def auto_create_alert_event(
             f"{triggered_rule['actual_value']}，超出阈值{triggered_rule['threshold']}，"
             f"触发等级{triggered_rule['trigger_level']}"
         ),
+        linkage.SOURCE_QUALITY_ID: quality_id,
+        linkage.SOURCE_QUALITY_CODE: water_quality_entry.get("登记编号", ""),
+        linkage.SOURCE_RULE_ID: rule_id,
     }
     rows.append(event)
+    linkage.register_alert_for_quality(water_quality_entry, event)
     return event
 
 

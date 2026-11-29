@@ -14,12 +14,19 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 业务回执、原件核销等跨模块幂等登记簿。它们不是业务模块，
+        # 不进入 module_names()，避免影响模块数量和导出范围。
+        self._registries: dict[str, dict[str, Any]] = {}
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
+
+    def registry(self, name: str) -> dict[str, Any]:
+        """取得一个命名幂等登记簿（回执、原件核销等）。"""
+        return self._registries.setdefault(name, {})
 
     def find(self, module: str, entry_id: int) -> dict[str, Any] | None:
         for row in self.rows(module):

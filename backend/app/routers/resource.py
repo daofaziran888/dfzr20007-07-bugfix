@@ -94,5 +94,31 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
-    return ActionResult(ok=entry is not None, message=message, entry=entry)
+    extra = {
+        "original_fields": payload.original_fields(),
+        "copy": payload.copy_name,
+        "role": payload.role,
+        "remark": payload.remark,
+    }
+    result = service.perform_action(
+        entry_id,
+        payload.action.strip(),
+        request_key=payload.request_key(),
+        extra=extra,
+    )
+    return ActionResult(**result)
+
+
+@router.get("/{module}/{entry_id}/receipt", response_model=ActionResult)
+def get_receipt(
+    module: str,
+    entry_id: int,
+    action: str | None = Query(default=None),
+    request_id: str | None = Query(default=None, alias="requestId"),
+) -> ActionResult:
+    """取回同一笔业务的办理回执；跨页或重试后仍返回原回执。"""
+    service = require_service(module)
+    receipt = service.receipt_for(entry_id, action, request_id)
+    if receipt is None:
+        return ActionResult(ok=False, message="尚未找到该笔业务的办理回执")
+    return ActionResult(ok=True, message="已取回办理回执", receipt=receipt)

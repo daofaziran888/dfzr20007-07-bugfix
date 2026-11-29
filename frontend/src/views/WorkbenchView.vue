@@ -60,6 +60,9 @@
             >
               {{ action }}
             </button>
+            <span v-if="pendingReason(row)" class="pending-hint" :data-testid="`pending-${row.id}`">
+              {{ pendingReason(row) }}
+            </span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -69,6 +72,10 @@
         </tr>
       </tbody>
     </table>
+
+    <p v-if="receiptNotice" class="receipt-notice" data-testid="receipt-notice">
+      {{ receiptNotice }}
+    </p>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -94,58 +101,75 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
 import {
   createEntry,
   downloadEntries,
-  listEntries,
-  moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
+import type { ActionOptions } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import { createWorkbenchState } from '@/domain/workbench'
 
 const props = defineProps<{ moduleKey: string }>()
-const meta = moduleMeta(props.moduleKey)
-const rows = ref<EntryRow[]>([])
-const total = ref(0)
-const errorMessage = ref('')
-const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+
+// 元数据、列表和统计都随路由参数变化重建，切页后表头、动作和所选记录
+// 必须同属正在办理的模块。状态逻辑抽到 composable，便于单测。
+const moduleKey = computed(() => props.moduleKey)
+const {
+  meta, rows, total, errorMessage, filters, stats, statusSummary, filterFields, reload, resetFilters,
+} = createWorkbenchState(moduleKey)
+
+const receiptNotice = ref('')
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
-const stats = computed(() => [
-  { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
-  },
-])
-const statusSummary = computed(() =>
-  meta.statuses.map((status) => ({
-    status,
-    count: rows.value.filter((row) => String(row.status) === status).length,
-  })),
-)
 
-function resetFilters() {
-  filters.value = {}
-  void reload()
+// 本次动作的幂等键按「模块/记录/动作」保存在内存里，同一页内重试沿用同一个键；
+// 后端按请求号取回原回执，跨页也不会让同一笔业务再生效一次。
+const requestKeys = reactive<Record<string, string>>({})
+
+function keyFor(moduleKeyValue: string, id: number, action: string): string {
+  const slot = `${moduleKeyValue}/${id}/${action}`
+  if (!requestKeys[slot]) {
+    requestKeys[slot] = `${moduleKeyValue}-${id}-${action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  }
+  return requestKeys[slot]
 }
+
+/**
+ * 模块自带的动作集就是该模块唯一可执行的动作。这里不做跨模块拼接，
+ * 保证切页后行内按钮只来自当前工作台，不会残留上一个模块的动作。
+ */
+function pendingReason(row: EntryRow): string {
+  if (meta.value.key !== 'alert_event') return ''
+  const reason = row._pending_reason
+  return typeof reason === 'string' ? reason : ''
+}
+
+// 切页时清掉上一个模块的临时提示与弹窗，避免残留。
+watch(
+  () => props.moduleKey,
+  () => {
+    receiptNotice.value = ''
+    showCreate.value = false
+    creating.value = false
+    createValues.value = {}
+  },
+)
 
 async function exportRows() {
   errorMessage.value = ''
   try {
-    await downloadEntries(meta.key, filters.value)
+    await downloadEntries(meta.value.key, filters.value)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
   }
 }
 
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = Object.fromEntries(meta.value.fields.map((field) => [field, '']))
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -154,7 +178,7 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const result = await createEntry(meta.value.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
@@ -167,25 +191,32 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  receiptNotice.value = ''
+  const current = meta.value
+  const id = Number(row.id)
+  const options: ActionOptions = { requestKey: keyFor(current.key, id, action) }
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
+    const result = await applyAction(current.key, id, action, options)
+    // 页面已经切走时，丢弃迟到的结果，不要覆盖新页面的表头与提示。
+    if (current.key !== meta.value.key) return
+    if (!result.ok) {
+      errorMessage.value = result.pending_reason || result.message
+      // 待办原因已由后端登记，刷新后仍会出现在对应行上。
+      await reload()
+      return
+    }
+    if (result.receipt) {
+      receiptNotice.value = `${result.message}（回执 ${result.receipt.receipt_no}）`
+    }
     await reload()
   } catch (error) {
+    if (current.key !== meta.value.key) return
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
 }
-
-async function reload() {
-  errorMessage.value = ''
-  try {
-    const payload = await listEntries(meta.key, filters.value)
-    rows.value = payload.items
-    total.value = payload.total
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
-  }
-}
-
-onMounted(reload)
 </script>
+
+<style scoped>
+.pending-hint { color: #b45309; font-size: 12px; margin-left: 6px; }
+.receipt-notice { color: #166534; font-size: 12px; margin: 8px 0 0; }
+</style>

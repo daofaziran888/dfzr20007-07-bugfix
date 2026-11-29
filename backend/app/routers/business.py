@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.business_engine import (
     auto_create_alert_event,
@@ -60,15 +60,18 @@ def module_persona(module_key: str) -> dict[str, Any]:
 # ============================================================
 
 
-@router.post("/check-quality-threshold/{quality_id}")
-def check_quality_threshold(quality_id: int) -> dict[str, Any]:
+@router.post("/check-quality-threshold/{quality_ref}")
+def check_quality_threshold(quality_ref: str) -> dict[str, Any]:
     """对指定水质检测记录运行全部预警规则，返回触发情况。
 
     交叉模块：水质检测 × 预警规则 → 预警事件
+    支持数字 id 或登记编号；生成的预警写入实际来源，同一检测同一规则只生成一次。
     """
-    quality_entry = store.find("water_quality", quality_id)
+    from app.services.linkage import resolve_entry
+
+    quality_entry = resolve_entry("water_quality", quality_ref)
     if quality_entry is None:
-        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_id}不存在")
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_ref}不存在")
 
     alert_rules = store.rows("alert_rule")
     triggered = check_water_quality_threshold(quality_entry, alert_rules)
@@ -79,12 +82,110 @@ def check_quality_threshold(quality_id: int) -> dict[str, Any]:
         events_created.append(event)
 
     return {
-        "quality_id": quality_id,
+        "quality_id": quality_entry.get("id"),
+        "quality_registration": quality_entry.get("登记编号", ""),
         "rules_checked": len(alert_rules),
         "triggered_count": len(triggered),
         "triggered_rules": triggered,
         "events_created": events_created,
+        "associated_alert_ids": [event.get("id") for event in events_created],
     }
+
+
+@router.get("/quality/{quality_ref}/confirmation")
+def quality_confirmation(quality_ref: str, request_id: str | None = None) -> dict[str, Any]:
+    """核对一笔结果未知的原确认：已生效返回回执，未生效可重新办理。"""
+    from app.services import service_for
+
+    service = service_for("water_quality")
+    entry = service.resolve(quality_ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_ref}不存在")
+    return service.confirmation_status(int(entry["id"]), request_id)
+
+
+@router.get("/quality/{quality_ref}/review")
+def quality_review(quality_ref: str) -> dict[str, Any]:
+    """查看本次检测的异常复核轮次与各指标完成情况。"""
+    from app.services import service_for
+
+    service = service_for("water_quality")
+    entry = service.resolve(quality_ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_ref}不存在")
+    return service.review_status(int(entry["id"]))
+
+
+@router.get("/quality/{quality_ref}/alerts")
+def quality_alerts(quality_ref: str) -> dict[str, Any]:
+    """按实际关联列出某次检测生成的全部预警事件。"""
+    from app.services import service_for
+
+    service = service_for("water_quality")
+    entry = service.resolve(quality_ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_ref}不存在")
+    alerts = service.linked_alerts(int(entry["id"])) or []
+    return {
+        "quality_id": entry["id"],
+        "registration": entry.get("登记编号", ""),
+        "alerts": alerts,
+        "total": len(alerts),
+    }
+
+
+@router.get("/alerts/{alert_ref}/association")
+def alert_association(alert_ref: str) -> dict[str, Any]:
+    """查看预警事件与检测的实际关联（两个模块 id 相同不算关联）。"""
+    from app.services import service_for
+    from app.services.linkage import resolve_entry
+
+    service = service_for("alert_event")
+    entry = resolve_entry("alert_event", alert_ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"预警事件{alert_ref}不存在")
+    return service.association(int(entry["id"])) or {}
+
+
+@router.get("/quality/{quality_ref}/issuance-receipt")
+def quality_issuance_receipt(quality_ref: str) -> dict[str, Any]:
+    """取回某次检测这一轮已经签发的预警办理回执。"""
+    from app.services import service_for
+    from app.services.linkage import issuance_by_quality
+
+    service = service_for("water_quality")
+    entry = service.resolve(quality_ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_ref}不存在")
+    receipt = issuance_by_quality(int(entry["id"]))
+    if receipt is None:
+        return {"quality_id": entry["id"], "receipt": None, "message": "该检测尚无可取回的预警办理回执"}
+    return {"quality_id": entry["id"], "receipt": receipt}
+
+
+@router.post("/system/original-confirm-service")
+def set_original_confirm_service(
+    online: bool | None = Query(default=None),
+    body: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    """模拟原确认服务上线/离线，用于现场原件核验与离线提交。
+
+    支持 `?online=false` 查询参数，也接受 `{"online": false}` 请求体。
+    """
+    from app.services.linkage import set_original_service_online
+
+    if online is None:
+        online = True
+        if isinstance(body, dict) and "online" in body:
+            online = bool(body["online"])
+    return {"original_confirm_online": set_original_service_online(online)}
+
+
+@router.get("/system/original-confirm-service")
+def get_original_confirm_service() -> dict[str, Any]:
+    from app.services.linkage import original_service_online
+
+    return {"original_confirm_online": original_service_online()}
 
 
 # ============================================================
